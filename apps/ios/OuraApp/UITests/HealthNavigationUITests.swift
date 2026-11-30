@@ -68,6 +68,20 @@ final class HealthNavigationUITests:XCTestCase {
             XCTAssertTrue(tab.waitForExistence(timeout:30));tab.tap();XCTAssertTrue(tab.isSelected)
         }
     }
+    func testActivityShowsMovementOutsideWorkouts() {
+        continueAfterFailure = false
+        let app = XCUIApplication(); app.launch()
+        XCTAssertTrue(app.tabBars.buttons["Vitals"].waitForExistence(timeout: 30))
+        app.tabBars.buttons["Vitals"].tap()
+        app.segmentedControls.buttons["Activity"].tap()
+        let other = app.descendants(matching: .any)["other-movement-heading"].firstMatch
+        reveal(other, in: app); XCTAssertTrue(other.isHittable)
+        capture("Other movement")
+        let workouts = app.descendants(matching: .any)["workout-heading"].firstMatch
+        reveal(workouts, in: app); XCTAssertTrue(workouts.isHittable)
+        capture("Movement and workouts")
+        XCTAssertFalse(app.navigationBars["Health Access"].exists)
+    }
     func testLiveSleepHistoryAndAdjustment() {
         continueAfterFailure = false
         let app = XCUIApplication(); app.launch()

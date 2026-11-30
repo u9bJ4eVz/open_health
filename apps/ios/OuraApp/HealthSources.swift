@@ -193,6 +193,70 @@ extension HealthOverlay {
     }
 }
 extension Summary {
+    func movementPeriodsOutsideWorkouts(on day: String) -> [MovementPeriod] {
+        let periods = movement_periods.filter { $0.day == day }
+        let covered = workoutMinuteRanges(forDay: day)
+        guard !covered.isEmpty else { return periods }
+        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar(forDay: day).timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        guard let first = formatter.date(from: day + " 00:00"),
+              let last = calendar(forDay: day).date(byAdding: .day, value: 2, to: first) else { return [] }
+        let lower = Int64(first.timeIntervalSince1970), upper = Int64(last.timeIntervalSince1970)
+        let clock = DateFormatter(); clock.locale = formatter.locale
+        clock.timeZone = formatter.timeZone; clock.dateFormat = "HH:mm"
+        let readings = Dictionary(activity_samples.filter { $0.unix >= lower && $0.unix < upper && $0.met.isFinite && $0.ringObserved != false }
+            .map { ($0.unix / 60, $0.met) }, uniquingKeysWith: { _, latest in latest })
+        var result: [MovementPeriod] = []
+        for period in periods {
+            guard let start = formatter.date(from: day + " " + period.start), period.duration_min > 0 else { continue }
+            var cursor = Int64(start.timeIntervalSince1970 / 60)
+            let end = cursor + Int64(period.duration_min)
+            var fragments: [Range<Int64>] = []
+            for workout in covered {
+                if workout.upperBound <= cursor { continue }
+                if workout.lowerBound >= end { break }
+                if workout.lowerBound > cursor { fragments.append(cursor..<min(workout.lowerBound, end)) }
+                cursor = max(cursor, workout.upperBound)
+                if cursor >= end { break }
+            }
+            if cursor < end { fragments.append(cursor..<end) }
+            for fragment in fragments {
+                // Keep a short remainder: the original bout already satisfied the
+                // detector's minimum length before the workout portion was removed.
+                var row = period
+                row.start = clock.string(from: Date(timeIntervalSince1970: Double(fragment.lowerBound * 60)))
+                row.end = clock.string(from: Date(timeIntervalSince1970: Double(fragment.upperBound * 60)))
+                row.duration_min = Int(fragment.count)
+                let measured = fragment.compactMap { readings[$0] }
+                if !measured.isEmpty { row.mean_met = measured.reduce(0, +) / Double(measured.count) }
+                result.append(row)
+            }
+        }
+        return result
+    }
+
+    private func workoutMinuteRanges(forDay day: String) -> [Range<Int64>] {
+        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar(forDay: day).timeZone; formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let ranges = workoutsOn(day).compactMap { w -> Range<Int64>? in
+            let start = w.startUnix.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
+                ?? formatter.date(from: w.start)
+            guard let start, w.durationMin > 0 else { return nil }
+            // Use the displayed whole-minute workout duration for both the list
+            // subtraction and totals; absolute timestamps preserve travel dates.
+            let a = Int64(start.timeIntervalSince1970 / 60)
+            return a..<(a + Int64(w.durationMin))
+        }.sorted { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<Int64>] = []
+        for range in ranges {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else { merged.append(range) }
+        }
+        return merged
+    }
+
     func movementTotal(for day:String) -> MovementTotal {
         var moving=Set<Int64>(),inactive=Set<Int64>(),active=Set<Int64>()
         let sleepRanges=nights.compactMap { n -> (Int64,Int64)? in
@@ -207,10 +271,10 @@ extension Summary {
             guard !sleepRanges.contains(where:{$0.0 <= m && m < $0.1}) else { continue }
             if sample.met >= 1.5 { moving.insert(m);if sample.met >= 3 { active.insert(m) } } else if sample.ringObserved != false { inactive.insert(m) }
         }
-        for w in workouts where w.isWorkout == 1 {
-            guard let start=formatter.date(from:w.start) else { continue }
-            let a=Int64(start.timeIntervalSince1970/60)
-            for m in a..<(a+Int64(max(0,w.durationMin))) where m*60 >= lower && m*60 < upper { moving.insert(m);active.insert(m);inactive.remove(m) }
+        for range in workoutMinuteRanges(forDay: day) {
+            let a = max(range.lowerBound, lower / 60), b = min(range.upperBound, upper / 60)
+            guard b > a else { continue }
+            for m in a..<b { moving.insert(m);active.insert(m);inactive.remove(m) }
         }
         return MovementTotal(moving:moving.count,inactive:inactive.count,active:active.count)
     }

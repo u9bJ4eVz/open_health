@@ -12,6 +12,7 @@
 - Keep observation dates visible and break nightly chart lines across missing days.
 
 ### Fixed
+- Exclude workout-covered minutes from other movement rows and activity exports; retain partial bouts outside workouts and use the same interval union for movement totals.
 - Apply and reset sleep-window edits in model-free builds, with visible save/refresh failures.
 - Stop unclassified naps from discarding recorded main nights; union overlapping sleep intervals and use one main night per date for a strictly prior 30-day symptom baseline.
 - Trim terminal awake/activity tails when sustained observed movement supports getting up; distinguish final awakening from the in-bed boundary.

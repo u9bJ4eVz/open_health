@@ -1253,10 +1253,10 @@ struct ActivityReport: View {
             Readout(value:"\(movement.moving) min",caption:"total movement")
             Readout(value:s.activity_samples.isEmpty ? "—" : "\(movement.inactive) min",caption:"inactivity")
         }.padding(16).background(Obs.inset,in:RoundedRectangle(cornerRadius:18))
-        Rule("Movement periods")
-        let periods = s.movement_periods.filter { $0.day == day }
+        Rule("Other movement").accessibilityIdentifier("other-movement-heading")
+        let periods = s.movementPeriodsOutsideWorkouts(on: day)
         if periods.isEmpty {
-            Text(amounts == nil ? "No activity readings saved for this day." : "No sustained movement periods in the saved data.").font(.subheadline).foregroundStyle(Obs.ink2)
+            Text(amounts == nil ? "No activity readings saved for this day." : "No additional movement periods outside recorded workouts.").font(.subheadline).foregroundStyle(Obs.ink2)
         } else {
             ForEach(periods) { period in
                 HStack(alignment: .top) {
@@ -1271,7 +1271,7 @@ struct ActivityReport: View {
             }
         }
         let ws = s.workoutsOn(day)
-        Rule("Workouts")
+        Rule("Workouts").accessibilityIdentifier("workout-heading")
         if ws.isEmpty {
             Text("No workouts recorded for this day.").font(.subheadline).foregroundStyle(Obs.ink2)
         } else {

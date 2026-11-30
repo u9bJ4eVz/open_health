@@ -54,7 +54,7 @@ jobs:
           xcodebuild build -project OuraApp.xcodeproj -scheme OuraApp -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
       - name: Foundation sleep and import regressions
         run: |
-          for fixture in 49 47 46 _merge _refinements _models; do
+          for fixture in 50 49 47 46 _merge _refinements _models; do
             swiftc -module-cache-path /tmp/health-swift-cache \
               apps/ios/OuraApp/CalendarHistory.swift apps/ios/OuraApp/HealthDisplay.swift \
               apps/ios/OuraApp/Models.swift apps/ios/OuraApp/SleepAnalysis.swift \
