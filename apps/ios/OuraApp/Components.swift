@@ -49,15 +49,28 @@ struct SessionRow: View {
     let label: String
     let durationMin: Int
     let startHM: String
+    var activeKcal:Double? = nil
+    var contribution:Double? = nil
+    var imported = false
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: activitySymbol(label)).font(.system(size: 14))
-                .foregroundStyle(Obs.ink2).frame(width: 20)
-            Text(actLabel(label)).font(Obs.mono(13, .medium)).foregroundStyle(Obs.ink)
-            Spacer()
-            Text("\(durationMin) min").font(Obs.mono(12)).foregroundStyle(Obs.ink2)
-            Text(startHM).font(Obs.mono(11)).foregroundStyle(Obs.muted)
-        }
+        HStack(alignment:.top,spacing:12) {
+            Image(systemName:activitySymbol(label)).foregroundStyle(Obs.good).frame(width:24)
+            VStack(alignment:.leading,spacing:5) {
+                Text(actLabel(label)).font(.headline).foregroundStyle(Obs.ink)
+                Text("\(startHM) · \(durationMin) min").font(.subheadline).foregroundStyle(Obs.ink2)
+                if let contribution,let activeKcal,abs(contribution-activeKcal)>0.5 {
+                    Text("\(HealthDisplay.value(contribution)) kcal counted in this day").font(.caption).foregroundStyle(Obs.ink2)
+                }
+            }
+            Spacer(minLength:8)
+            if imported || activeKcal != nil {
+                VStack(alignment:.trailing,spacing:4) {
+                    Text(HealthDisplay.value(activeKcal)).font(Obs.serif(22,.semibold)).monospacedDigit()
+                    Text(activeKcal == nil ? "calories unavailable" : "active kcal").font(.caption).foregroundStyle(Obs.ink2)
+                }
+            }
+        }.padding(.vertical,12).overlay(alignment:.bottom){Rectangle().fill(Obs.rule).frame(height:0.5)}
+
     }
 }
 
@@ -361,19 +374,21 @@ struct VitalTrendView: View {
     }
 }
 
-private struct VitalTrendChart: View {
+struct VitalTrendChart: View {
     let points: [DatedVital]
     let start: String
     let end: String
     let baseline: Double?
     let accent: Color
     let decimals: Int
+    var height: CGFloat = 200
+    @ScaledMetric(relativeTo: .caption) private var axisWidth: CGFloat = 44
 
     var body: some View {
         let values = points.map(\.value)
         let lo = values.min() ?? 0
         let hi = values.max() ?? 1
-        let pad = max(hi - lo, 1e-6) * 0.12
+        let pad = max((hi - lo) * 0.12, decimals > 0 ? 0.1 : 1)
         let domainLo = lo - pad
         let domainHi = hi + pad
         let span = max(domainHi - domainLo, 1e-6)
@@ -393,7 +408,7 @@ private struct VitalTrendChart: View {
                     Spacer()
                     Text(tick(domainLo)).font(Obs.mono(9)).foregroundStyle(Obs.muted)
                 }
-                .frame(width: 36)
+                .frame(width: axisWidth)
                 Canvas { ctx, size in
                     for fraction in [0.0, 0.5, 1.0] {
                         let y = size.height * CGFloat(fraction)
@@ -419,11 +434,13 @@ private struct VitalTrendChart: View {
                         }
                     }
                     let dots = points.map { pt($0.date, $0.value) }
-                    let line = monotonePath(dots)
-                    ctx.stroke(line, with: .color(accent.opacity(0.12)),
-                               style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
-                    ctx.stroke(line, with: .color(accent),
-                               style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                    for group in HealthDisplay.segments(dates: points.map(\.date)) {
+                        let line = monotonePath(group.map { dots[$0] })
+                        ctx.stroke(line, with: .color(accent.opacity(0.12)),
+                                   style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+                        ctx.stroke(line, with: .color(accent),
+                                   style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                    }
                     for (i, p) in dots.enumerated() {
                         let last = i == dots.count - 1
                         let r: CGFloat = last ? 3.2 : 2.1
@@ -431,8 +448,9 @@ private struct VitalTrendChart: View {
                                  with: .color(accent.opacity(last ? 1 : 0.7)))
                     }
                 }
-                .frame(height: 200)
+                .frame(height: height)
                 .accessibilityLabel("Trend from \(YMD.short(start)) to \(YMD.short(end))")
+                .accessibilityValue(points.map { "\($0.date): \(tick($0.value))" }.joined(separator: "; "))
             }
             HStack {
                 Text(YMD.short(start)).font(Obs.mono(10)).foregroundStyle(Obs.ink2)

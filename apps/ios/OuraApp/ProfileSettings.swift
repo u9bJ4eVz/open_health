@@ -4,15 +4,13 @@ import HealthKit
 private struct EditableProfile {
     var sex: String
     var age: Double
-    var heightCm: Double
-    var weightKg: Double
+    var measurements: USProfileMeasurements
     var ringSize: Double
 
     init(_ profile: Profile?) {
         sex = profile?.sex ?? "M"
         age = profile?.age ?? 30
-        heightCm = (profile?.height_m ?? 1.78) * 100
-        weightKg = profile?.weight_kg ?? 75
+        measurements = USProfileMeasurements(heightM: profile?.height_m ?? 1.78, weightKg: profile?.weight_kg ?? 75)
         ringSize = profile?.ring_size ?? 10
     }
 }
@@ -22,8 +20,8 @@ private enum ProfileStore {
 
     static func save(_ p: EditableProfile) throws {
         let object: [String: Any] = [
-            "sex": p.sex, "age": p.age, "height_m": p.heightCm / 100,
-            "weight_kg": p.weightKg, "ring_size": p.ringSize,
+            "sex": p.sex, "age": p.age, "height_m": p.measurements.heightM,
+            "weight_kg": p.measurements.weightKg, "ring_size": p.ringSize,
         ]
         let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: url, options: .atomic)
@@ -95,14 +93,27 @@ private enum HealthProfileImporter {
 struct ProfileSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var profile: EditableProfile
+    @State private var goals=HealthGoals.load()
     @State private var importing = false
     @State private var message: String?
     @ObservedObject private var health = HealthExport.shared
+    @ObservedObject private var imports = HealthImport.shared
     let onSaved: () -> Void
 
     init(profile: Profile?, onSaved: @escaping () -> Void) {
         _profile = State(initialValue: EditableProfile(profile))
         self.onSaved = onSaved
+    }
+
+    private func profileField(_ title: String, unit: String, value: Binding<Double>) -> some View {
+        HStack {
+            Text(title).foregroundStyle(Obs.ink)
+            Spacer(minLength: 16)
+            TextField(title, value: value, format: .number.precision(.fractionLength(0...2)))
+                .multilineTextAlignment(.trailing).keyboardType(.decimalPad)
+                .accessibilityLabel("\(title), \(unit)")
+            Text(unit).foregroundStyle(Obs.ink2).frame(minWidth: 32, alignment: .leading)
+        }
     }
 
     var body: some View {
@@ -114,16 +125,13 @@ struct ProfileSettingsView: View {
                         Text("Male").tag("M")
                         Text("Other").tag("O")
                     }
-                    TextField("Age", value: $profile.age, format: .number.precision(.fractionLength(0...1)))
-                        .keyboardType(.decimalPad)
-                    TextField("Height (cm)", value: $profile.heightCm, format: .number.precision(.fractionLength(0...1)))
-                        .keyboardType(.decimalPad)
-                    TextField("Weight (kg)", value: $profile.weightKg, format: .number.precision(.fractionLength(0...1)))
-                        .keyboardType(.decimalPad)
-                    TextField("Ring size", value: $profile.ringSize, format: .number.precision(.fractionLength(0...1)))
-                        .keyboardType(.decimalPad)
+                    profileField("Age", unit: "years", value: $profile.age)
+                    profileField("Height", unit: "ft", value: $profile.measurements.feet)
+                    profileField("Height", unit: "in", value: $profile.measurements.inches)
+                    profileField("Weight", unit: "lb", value: $profile.measurements.pounds)
+                    profileField("Ring size", unit: "US", value: $profile.ringSize)
                 } header: {
-                    Text("Your data")
+                    Text("About you").font(Obs.serif(24,.semibold))
                 } footer: {
                     Text("Stored only on this iPhone and used by the cardiovascular and activity calculations.")
                 }
@@ -137,8 +145,11 @@ struct ProfileSettingsView: View {
                             case .success(let health):
                                 if let v = health.sex { profile.sex = v }
                                 if let v = health.age, v > 0 { profile.age = v }
-                                if let v = health.heightCm { profile.heightCm = v }
-                                if let v = health.weightKg { profile.weightKg = v }
+                                if let v = health.heightCm {
+                                    let converted = USProfileMeasurements(heightM: v / 100, weightKg: profile.measurements.weightKg)
+                                    profile.measurements.feet = converted.feet; profile.measurements.inches = converted.inches
+                                }
+                                if let v = health.weightKg { profile.measurements.pounds = v / 0.45359237 }
                                 message = "Imported available values from Apple Health."
                             case .failure(let error): message = error.localizedDescription
                             }
@@ -154,6 +165,22 @@ struct ProfileSettingsView: View {
                     if let message { Text(message).font(.footnote).foregroundStyle(Obs.ink2) }
                 }
 
+                Section("Daily goals") {
+                    profileField("Sleep",unit:"hours",value:$goals.sleepHours)
+                    profileField("Steps",unit:"steps",value:$goals.steps)
+                    profileField("Active Calories",unit:"kcal",value:$goals.activeCalories)
+                    if !goals.isValid { Text("Enter sleep from 1–16 hours, steps from 100–100,000 and active calories from 10–10,000.").font(.footnote).foregroundStyle(Obs.alert) }
+                }
+                Section("Workouts and missing readings") {
+                    Button(imports.enabled ? "Refresh Apple Health connection" : "Connect Apple Health workouts and metrics") {
+                        Task { await imports.connect(); onSaved() }
+                    }
+                    Text("Read Peloton and other saved workouts, active calories, blood oxygen and breathing. This app’s own exports are excluded.")
+                        .font(.footnote).foregroundStyle(Obs.ink2)
+                    if !imports.status.isEmpty { Text(imports.status).font(.footnote).foregroundStyle(Obs.ink2) }
+                    if imports.enabled { Button("Turn off import") { imports.disconnect(); onSaved() } }
+                }
+
                 Section {
                     Toggle("Write ring data to Apple Health", isOn: Binding(
                         get: { health.enabled },
@@ -163,6 +190,8 @@ struct ProfileSettingsView: View {
                         Text(health.status).font(.footnote).foregroundStyle(Obs.ink2)
                     }
                     if health.enabled {
+                        Button("Review Apple Health write access") { health.setEnabled(true,summary:SummaryCache.load()) }
+                            .disabled(health.requestingAccess)
                         Button("Remove Open Oura samples from Health") {
                             health.removeExportedSamples()
                         }
@@ -174,16 +203,23 @@ struct ProfileSettingsView: View {
                     Text("Exports workouts (and removes ones the ring no longer detects), sleep stages, heart rate, HRV, resting HR, steps, active calories, and distance. Data stays on this iPhone.")
                 }
             }
+            .listRowBackground(Obs.background)
             .scrollContentBackground(.hidden)
             .background(Obs.canvas.ignoresSafeArea())
-            .navigationTitle("profile")
+            .tint(Obs.link)
+            .navigationTitle("Profile")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         do {
+                            guard goals.isValid, profile.measurements.isValid, profile.age.isFinite, (1...120).contains(profile.age),
+                                  profile.ringSize.isFinite, (1...20).contains(profile.ringSize) else {
+                                message = "Check age, height, weight and ring size before saving."; return
+                            }
                             try ProfileStore.save(profile)
+                            goals.save()
                             onSaved()
                             dismiss()
                         } catch { message = "Could not save: \(error.localizedDescription)" }

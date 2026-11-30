@@ -54,16 +54,19 @@ enum Core {
     /// shared-core JSON — safe to compute on a background queue and show immediately.
     static func base() -> Summary {
         let path = DB.readPath()   // synced DB if present, else the bundled seed
-        // the phone's actual UTC offset, so night labels / sleep windows / digest
-        // timing match the wearer's local clock — not a hardcoded constant. The whole
-        // stack (web --tz-offset, the Python model runners, this FFI) takes whole
-        // hours, so round to the nearest hour (best representable value for the rare
-        // sub-hour zones like IST +5:30).
+        do { try CalendarHistory.prepare(dbPath: path) }
+        catch { return Summary(error: "Couldn’t save timezone history. Please try again.") }
+        // Legacy fallback for clients without a calendar sidecar. Native dates use
+        // Foundation's persisted historical zone offsets in the shared summary.
         let secs = TimeZone.current.secondsFromGMT()
         let tzOffset = Int64((Double(secs) / 3600).rounded())
         let json = summaryJson(dbPath: path, tzOffset: tzOffset)
         guard let data = json.data(using: .utf8) else { return Summary(error: "decode failed") }
-        do { return try JSONDecoder().decode(Summary.self, from: data) }
+        do {
+            var summary = try JSONDecoder().decode(Summary.self, from: data)
+            summary.applySignalSleepEstimates()
+            return summary
+        }
         catch {
             dlog("core", "summary decode failed: \(error) json=\(json.prefix(300))")
             return Summary(error: "decode failed")

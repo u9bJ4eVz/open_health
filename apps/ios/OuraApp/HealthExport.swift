@@ -28,6 +28,7 @@ final class HealthExport: ObservableObject {
         didSet { UserDefaults.standard.set(enabled, forKey: Self.enabledKey) }
     }
     @Published var status: String = ""
+    @Published private(set) var requestingAccess=false
 
     private let store = HKHealthStore()
     private let queue = DispatchQueue(label: "md.thomas.openoura.health", qos: .utility)
@@ -74,19 +75,18 @@ final class HealthExport: ObservableObject {
             status = "Export paused. Samples already in Health are left in place."
             return
         }
-        authorize { [weak self] ok, error in
-            guard let self else { return }
-            if let error {
-                DispatchQueue.main.async { self.status = error.localizedDescription }
-                return
+        guard !requestingAccess else { return }
+        requestingAccess=true
+        authorize { [weak self] ok,error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.requestingAccess=false
+                guard self.enabled else { return }
+                if let error { self.status=error.localizedDescription;return }
+                guard ok else { self.status="Apple Health write access was not granted.";return }
+                if let summary=summary ?? SummaryCache.load() { self.push(summary,force:true) }
+                else { self.status="On. Data will export after the next analysis." }
             }
-            guard ok else {
-                DispatchQueue.main.async { self.status = "Apple Health write access was not granted." }
-                return
-            }
-            if let summary { self.push(summary, force: true) }
-            else if let cached = SummaryCache.load() { self.push(cached, force: true) }
-            else { DispatchQueue.main.async { self.status = "On. Data will export after the next analysis." } }
         }
     }
 
@@ -96,10 +96,10 @@ final class HealthExport: ObservableObject {
         let fp = Self.fingerprint(summary)
         if !force, fp == UserDefaults.standard.string(forKey: Self.fingerprintKey) { return }
         queue.async { [weak self] in
-            guard let self, !self.pushing else { return }
+            guard let self,self.enabled,!self.pushing else { return }
             self.pushing = true
             defer { self.pushing = false }
-            self.authorizeAndWrite(summary, fingerprint: fp)
+            self.writeAuthorized(summary,fingerprint:fp)
         }
     }
 
@@ -138,30 +138,17 @@ final class HealthExport: ObservableObject {
         }
     }
 
-    private func authorizeAndWrite(_ summary: Summary, fingerprint fp: String) {
-        let group = DispatchGroup()
-        var authError: Error?
-        var authOK = false
-        group.enter()
-        authorize { ok, error in
-            authOK = ok
-            authError = error
-            group.leave()
-        }
-        group.wait()
-        if let authError {
-            DispatchQueue.main.async { self.status = authError.localizedDescription }
+    /// Automatic refresh is deliberately non-interactive. Authorization belongs
+    /// only to the explicit Profile action; write only categories already allowed.
+    private func writeAuthorized(_ summary:Summary,fingerprint fp:String) {
+        guard Self.shareTypes.contains(where:canShare) else {
+            DispatchQueue.main.async { self.status="Choose write access in Profile → Review Apple Health write access." }
             return
         }
-        guard authOK else {
-            DispatchQueue.main.async { self.status = "Apple Health write access was not granted." }
-            return
-        }
-
         let samples = buildSamples(summary)
         let workouts = plannedWorkouts(summary.workouts)
         dlog("health", "export \(samples.count) samples, \(workouts.count) workouts")
-        let types = Self.reconciliationTypes(canShare: canShare)
+        let types = Self.reconciliationTypes(canShare:canShare).filter(canShare)
         let collect = DispatchGroup()
         let collectionLock = NSLock()
         var ours: [HKObject] = []
@@ -293,7 +280,7 @@ final class HealthExport: ObservableObject {
     private func plannedWorkouts(_ workouts: [WorkoutSession]) -> [PlannedWorkout] {
         guard canShare(HKObjectType.workoutType()) else { return [] }
         var out: [PlannedWorkout] = []
-        for w in workouts where w.isWorkout >= 0.5 {
+        for w in workouts where w.isWorkout >= 0.5 && w.externalID == nil {
             guard let (start, end) = Self.workoutDates(w) else { continue }
             out.append(PlannedWorkout(id: w.id, type: Self.activityType(w.label), start: start, end: end))
         }

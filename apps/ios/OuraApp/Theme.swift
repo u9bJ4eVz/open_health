@@ -1,9 +1,7 @@
 import SwiftUI
 import UIKit
 
-// thomas.md Quiet Ink: warm paper, serif titles, sans UI, mono numbers.
-// Color is semantic, not decorative: gray when nothing is going on, green when
-// something is genuinely good, orange/red when there is a problem.
+// Native semantic surfaces and scalable type, shared by new tabs and existing reports.
 
 enum Obs {
     private static func adaptive(light: UInt32, dark: UInt32) -> Color {
@@ -17,19 +15,21 @@ enum Obs {
         })
     }
 
-    // Paper / ink — same values as thomas.md.
-    static let paper = adaptive(light: 0xfbfaf6, dark: 0x131110)
-    static let ink = adaptive(light: 0x26231e, dark: 0xefebe2)
-    static let ink2 = adaptive(light: 0x57534b, dark: 0xcfc9bf)
-    static let muted = adaptive(light: 0x6e695f, dark: 0xa8a195)
-    static let link = adaptive(light: 0x2e2b26, dark: 0xe3ddd2)
-    static let rule = adaptive(light: 0xe7e3da, dark: 0x2c2925)
+    static let background = adaptive(light: 0xf5f4f0, dark: 0x10182f)
+    static let paper = adaptive(light: 0xffffff, dark: 0x16213b)
+    static let inset = adaptive(light: 0xf2f2ef, dark: 0x202b46)
+    static let ink = adaptive(light:0x202535,dark:0xf0eadc)
+    static let ink2 = Color.secondary
+    static let muted = Color.secondary
+    static let link = adaptive(light: 0x92501e, dark: 0xf3b678)
+    static let rule = adaptive(light: 0xdededa, dark: 0x2c3047)
 
     // Diagrams sit in the same ink family. Status uses the investing-post green/orange.
-    static let chart = adaptive(light: 0x6e695f, dark: 0xa8a195)
-    static let good = adaptive(light: 0x1baf7a, dark: 0x2ec48c)
-    static let bad = adaptive(light: 0xeb6834, dark: 0xe07a4a)
-    static let alert = adaptive(light: 0xc4472c, dark: 0xe06a4f)
+    static let chart = adaptive(light: 0x88622a, dark: 0xf3b678)
+    static let movement = adaptive(light: 0xb95032, dark: 0xffb07b)
+    static let good = adaptive(light: 0x267553, dark: 0x6ce0c4)
+    static let bad = Color(uiColor: .systemOrange)
+    static let alert = Color(uiColor: .systemRed)
 
     // Back-compat names. `teal` is the quiet chart color; `yellow` is a problem.
     static var teal: Color { chart }
@@ -40,14 +40,14 @@ enum Obs {
     static var baseLow: Color { paper }
     static var trace: Color { rule }
 
-    static var canvas: some View { paper.ignoresSafeArea() }
+    static var canvas: some View { background.ignoresSafeArea() }
 
     // Sleep stages keep distinct hues (deep / light / REM / wake). Other charts
     // stay gray unless a value is actually good or a problem.
-    static let deep = adaptive(light: 0x104281, dark: 0x5598e7)
-    static let light = adaptive(light: 0x6da7ec, dark: 0x9ec5f4)
-    static let rem = adaptive(light: 0x1baf7a, dark: 0x2ec48c)
-    static let wake = adaptive(light: 0xeda100, dark: 0xeda100)
+    static let deep = adaptive(light: 0x354b78, dark: 0x55689d)
+    static let light = adaptive(light: 0x657ba8, dark: 0xc6d0ec)
+    static let rem = adaptive(light: 0x7a75ad, dark: 0x9199ce)
+    static let wake = adaptive(light: 0xeb9a83, dark: 0xeb9a83)
     static func stage(_ s: Int) -> Color {
         switch s { case 1: return deep; case 2: return light; case 3: return rem; default: return wake }
     }
@@ -71,13 +71,25 @@ enum Obs {
     }
 
     static func serif(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        .system(size: size, weight: weight, design: .serif)
+        .system(style(size), design: .serif).weight(weight)
     }
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        .system(size: size, weight: weight, design: .monospaced)
+        .system(style(size), design: .default).weight(weight)
     }
     static func prose(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        .system(size: size, weight: weight)
+        .system(style(size)).weight(weight)
+    }
+    private static func style(_ size: CGFloat) -> Font.TextStyle {
+        switch size {
+        case 32...: return .largeTitle
+        case 26..<32: return .title
+        case 22..<26: return .title2
+        case 19..<22: return .title3
+        case 16..<19: return .body
+        case 14..<16: return .subheadline
+        case 12..<14: return .footnote
+        default: return .caption
+        }
     }
 }
 
@@ -110,20 +122,18 @@ struct ObsRule: View {
 
 struct ObsCard: ViewModifier {
     var padding: CGFloat = 18
-    var radius: CGFloat = 10
+    var radius: CGFloat = 24
     func body(content: Content) -> some View {
         content
-            .padding(padding)
-            .background(Obs.paper, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(Obs.rule, lineWidth: 1)
-            )
+            .padding(.vertical,padding)
+            .frame(maxWidth:.infinity,alignment:.leading)
+            .overlay(alignment:.bottom) { Rectangle().fill(Obs.rule).frame(height:0.7) }
+
     }
 }
 
 extension View {
-    func obsCard(padding: CGFloat = 18, radius: CGFloat = 10) -> some View {
+    func obsCard(padding: CGFloat = 18, radius: CGFloat = 24) -> some View {
         modifier(ObsCard(padding: padding, radius: radius))
     }
 }

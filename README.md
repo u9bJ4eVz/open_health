@@ -1,3 +1,15 @@
+# Open Health — native iPhone fork
+
+A community fork of [Th0rgal/open_health](https://github.com/Th0rgal/open_health), using the [open_oura](https://github.com/Th0rgal/open_oura) ring engine. Original attribution and license are retained below.
+
+This fork adds Today / Vitals / My Health navigation, US display units, persistent Apple Health workout imports with calorie contributions, daily sleep/debt history, nap details, and historical timezone support. It works without private model files; unavailable readings remain unavailable. Signal-derived stages are algorithmic interpretations, not independently validated measurements.
+
+Source only: no personal health records, pairing keys, signing certificates, private travel history or device configuration are included. Supply your own developer team and bundle identifier when building; see [direct-device build instructions](apps/ios/ADHOC.md). Updates to an existing installation must retain that installation's identity to preserve local data.
+
+Private calendar policy, generated timezone offsets, sleep adjustments, profile and import caches stay beside the local database and are gitignored. Historical travel cannot be inferred without a previously recorded timezone or a user correction.
+
+## Upstream documentation
+
 # Open Health
 
 Your health data, on your own devices.

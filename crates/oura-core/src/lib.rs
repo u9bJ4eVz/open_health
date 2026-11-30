@@ -37,7 +37,7 @@ pub fn summary_json(db_path: String, tz_offset: i64) -> String {
     match oura_summary::build_summary(
         std::path::Path::new(&db_path),
         tz_offset,
-        &oura_summary::NoModelRunner,
+        &oura_summary::SignalModelRunner,
     ) {
         Ok(v) => v.to_string(),
         Err(e) => json!({ "error": e.to_string() }).to_string(),
@@ -726,11 +726,23 @@ impl RingSession {
             .authenticate(&key)
             .await
             .map_err(|e| fail(e.to_string()))?;
+        if let Ok(battery) = client.battery().await {
+            progress.on_progress(format!("battery {} {}", battery.percent, battery.charging_progress), 0, 0);
+        }
         progress.on_progress("setup".into(), 0, 0);
         client
             .setup_app_stream()
             .await
             .map_err(|e| fail(e.to_string()))?;
+        // Stream registration alone does not enable measurement after a ring reset.
+        // Automatic mode is idempotent. Refusals must be visible, but not lose sync data.
+        for (id, label) in [(0x02, "daytime_hr"), (0x03, "exercise_hr"), (0x04, "spo2"),
+                            (0x08, "resting_hr"), (0x0b, "real_steps"), (0x0d, "cva_ppg")] {
+            match client.set_feature_mode(id, 0x01).await {
+                Ok(()) => progress.on_progress(format!("feature {label}: automatic"), 0, 0),
+                Err(e) => progress.on_progress(format!("feature {label}: unavailable ({e})"), 0, 0),
+            }
+        }
         // Push the phone's clock to the ring so this boot logs a `time_sync` anchor.
         // Without one, a rebooted ring's nights have no bridge to wall-clock time:
         // `time_sync` is the only wall-clock anchor in the event stream, and it is

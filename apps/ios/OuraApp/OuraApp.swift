@@ -51,8 +51,8 @@ struct TodayCard: View {
                         ObsTag("activity", icon: "figure.walk")
                         Spacer()
                         if let st = s.activity_daily[day] {
-                            Text("\(Int(st.steps ?? 0)) steps").font(Obs.mono(11)).foregroundStyle(Obs.ink2)
-                            Text("· \(Int(st.active_kcal ?? 0)) kcal").font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                            Text("\(HealthDisplay.value(st.active_kcal)) active kcal").font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                            Text("· \(HealthDisplay.value(st.steps)) steps").font(Obs.mono(11)).foregroundStyle(Obs.ink2)
                         }
                         Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Obs.trace)
                     }
@@ -137,16 +137,15 @@ struct AllDaysView: View {
             .frame(width: 36, alignment: .leading)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(night?.in_bed_h.map { String(format: "%.1fh", $0) } ?? "–")
+                    Text(HealthDisplay.sleepDuration(night?.asleepMinutes))
                         .font(Obs.mono(12, .medium)).foregroundStyle(night == nil ? Obs.muted : Obs.ink)
+                    if let st = stat, let kcal = st.active_kcal {
+                        Text("·").foregroundStyle(Obs.trace)
+                        Text("\(HealthDisplay.value(kcal)) active kcal").font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+                    }
                     if let st = stat, let steps = st.steps {
                         Text("·").foregroundStyle(Obs.trace)
-                        Text("\(Self.number.string(from: NSNumber(value: Int(steps))) ?? "0") steps")
-                            .font(Obs.mono(12)).foregroundStyle(Obs.ink2)
-                    }
-                    if let st = stat, let kcal = st.active_kcal, kcal > 0 {
-                        Text("·").foregroundStyle(Obs.trace)
-                        Text("\(Int(kcal)) kcal").font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+                        Text("\(HealthDisplay.value(steps)) steps").font(Obs.mono(12)).foregroundStyle(Obs.ink2)
                     }
                 }
                 if let n = night, n.hasHypnogram {
@@ -792,7 +791,7 @@ private struct SyncIndicatorButton: View {
 // ── root ─────────────────────────────────────────────────────────────────────
 struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var s: Summary? = SummaryCache.load()
+    @State private var s: Summary? = HealthOverlay.cachedDisplay(SummaryCache.load())
     @State private var report: ReportSel?
     /// QA hooks for `simctl launch … -openSync` / `-openDay YYYY-MM-DD [activity]`, so
     /// a screen can be captured without driving the UI. Ignored in normal launches.
@@ -842,14 +841,7 @@ struct RootView: View {
     var body: some View {
         ZStack {
             Obs.canvas.ignoresSafeArea()
-            if let s {
-                content(s)
-            } else {
-                VStack(spacing: 14) {
-                    ProgressView().tint(Obs.ink)
-                    Text("Loading your data…").font(Obs.mono(12)).foregroundStyle(Obs.ink2)
-                }
-            }
+            content(s ?? Summary())
         }
         .fullScreenCover(item: $report) { sel in if let s { DayReportView(s: s, day: sel.day, tab: sel.sleep ? .sleep : .activity) } }
         .sheet(isPresented: $showAllDays) { if let s { AllDaysView(s: s) } }
@@ -860,10 +852,8 @@ struct RootView: View {
         .sheet(isPresented: $showProfile) { ProfileSettingsView(profile: s?.profile, onSaved: refreshDerivedData) }
         .sheet(isPresented: $showSleepDebt) { if let debt = s?.sleepDebt { SleepDebtDetail(debt: debt) } }
         .sheet(item: $vital) { kind in if let s { VitalTrendView(s: s, kind: kind) } }
-        #if TORCH
         .environment(\.dayAnalysis, DayAnalysisContext(summary: s,
             isBusy: isRefreshingSummary || ring.busy, refresh: refreshDayAnalysis))
-        #endif
         .onAppear {
             // A cached summary makes launch immediate; this forced load replaces it
             // with SQLite + model output without blanking the existing Today card.
@@ -920,9 +910,8 @@ struct RootView: View {
         }
     }
 
-    #if TORCH
     @MainActor private func refreshDayAnalysis(_ request: DayAnalysisRequest) async -> String? {
-        guard !isRefreshingSummary, !ring.busy, let previous = s else {
+        guard !isRefreshingSummary, !ring.busy, let previous = SummaryCache.load() else {
             return "Wait for sync and analysis to finish, then try again."
         }
         guard WorkCoordinator.shared.available else { return "Keep the app open to refresh analysis." }
@@ -950,13 +939,18 @@ struct RootView: View {
         let result: (summary: Summary, error: String?) = await withCheckedContinuation { completion in
             DispatchQueue.global(qos: .userInitiated).async {
                 completion.resume(returning: run.perform {
-                    Core.refreshAnalysis(previous, request: request, progress: progress)
+                    #if TORCH
+                    return Core.refreshAnalysis(previous, request: request, progress: progress)
+                    #else
+                    let fresh = Core.base()
+                    return fresh.error == nil ? (fresh, nil) : (previous, "Couldn’t reload saved sleep. Try again.")
+                    #endif
                 })
             }
         }
         let canPublish = generation == loadGeneration && !run.isCancelled && WorkCoordinator.shared.available
         if canPublish && result.error == nil {
-            s = result.summary
+            s = await HealthImport.shared.augment(result.summary)
             SummaryCache.save(result.summary)
             HealthExport.shared.push(result.summary)
         }
@@ -970,7 +964,6 @@ struct RootView: View {
         dlog("models", "refresh end day=\(request.day) kind=\(request.kind.rawValue) cancelled=\(run.isCancelled)")
         return canPublish ? result.error : "Refresh paused. Keep the app open and try again."
     }
-    #endif
 
     private func load(force: Bool = false, clearCurrent: Bool = false) {
         guard force || s == nil else { return }
@@ -1019,10 +1012,12 @@ struct RootView: View {
                     completion.resume(returning: summary)
                 }
             }
+            let display = full.error == nil ? await HealthImport.shared.augment(full) : full
             if generation == loadGeneration {
                 if !run.isCancelled, WorkCoordinator.shared.available {
                     if full.error == nil {
-                        s = full
+                        s = display
+                        MetricAudit.save(display,importStatus:HealthImport.shared.status)
                         SummaryCache.save(full)
                         HealthExport.shared.push(full)
                     } else if s == nil { s = full }
@@ -1037,185 +1032,12 @@ struct RootView: View {
         }
     }
 
-    @ViewBuilder private func content(_ s: Summary) -> some View {
-        let latestTemp = s.nights.first { $0.skin_temp != nil }
-        let latestOxygen = s.nights.first { $0.spo2_mean != nil }
-        let recentTemperatures = Array(s.nights.compactMap(\.skin_temp).prefix(14).reversed())
-        let recentOxygen = Array(s.nights.compactMap(\.spo2_mean).prefix(14).reversed())
-        let latestHR = s.vitals.hr
-        ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("Open Oura").font(Obs.serif(22)).foregroundStyle(Obs.ink)
-                        Text("beta").font(Obs.mono(9, .medium)).tracking(1.2).foregroundStyle(Obs.muted)
-                        Spacer()
-                        Button { showProfile = true } label: {
-                            Image(systemName: "person.crop.circle")
-                                .font(.system(size: 17)).foregroundStyle(Obs.ink2)
-                        }
-                        SyncIndicatorButton(ring: ring) { showSync = true }
-                    }
-
-                    if let err = s.error {
-                        ObsTag("no data"); Text(err).font(Obs.mono(13)).foregroundStyle(Obs.bad)
-                    } else {
-                        // digest headline
-                        if let d = s.digest {
-                            Text(d).font(Obs.prose(16, .regular)).foregroundStyle(Obs.ink)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        // today — last night's sleep + that day's activity as one unit, the
-                        // hero of the home; tap the sleep or the activity region for its report.
-                        if let day = s.days.first {
-                            HStack(spacing: 9) {
-                                ObsTag(displayedDayLabel(day), icon: "sun.max.fill")
-                                    .fixedSize()
-                                if displayedDayLabel(day) != day {
-                                    Text(String(day.suffix(5))).font(Obs.mono(11)).foregroundStyle(Obs.muted)
-                                }
-                                if ring.busy || isRefreshingSummary {
-                                    ProgressView().controlSize(.mini).scaleEffect(0.68).tint(Obs.ink)
-                                    // one line next to the tag: short labels, no wrapping
-                                    Text((ring.busy ? "Syncing ring" : (modelProgress.label ?? "Analyzing saved data")).lowercased()).font(Obs.mono(9, .medium))
-                                        .tracking(0.6).foregroundStyle(Obs.ink2)
-                                        .lineLimit(1).minimumScaleFactor(0.8).truncationMode(.tail)
-                                }
-                            }
-                            .animation(.easeInOut(duration: 0.2), value: ring.busy || isRefreshingSummary)
-                            TodayCard(s: s, day: day,
-                                      onSleep: { report = ReportSel(day: day, sleep: true) },
-                                      onActivity: { report = ReportSel(day: day, sleep: false) })
-                        }
-
-                        // vitals
-                        ObsRule()
-                        ObsTag("vitals", icon: "waveform.path.ecg")
-                        HStack(alignment: .top, spacing: 24) {
-                            VitalCell(tag: "nightly hrv", value: f(s.vitals.hrv.latest), unit: "ms",
-                                      delta: s.vitals.hrv.delta_pct, series: s.vitals.hrv.series,
-                                      baseline: s.vitals.hrv.baseline,
-                                      action: { vital = .hrv })
-                            VitalCell(tag: "heart rate",
-                                      value: f(latestHR?.latest ?? s.vitals.rhr.latest), unit: "bpm",
-                                      series: s.vitals.rhr.series,
-                                      baseline: s.vitals.rhr.baseline,
-                                      deltaGoodWhenPositive: false,
-                                      detail: latestHR.map { latestLabel(date: $0.date, time: $0.hm) }
-                                          ?? "nightly minimum",
-                                      action: { vital = .heartRate })
-                        }
-                        HStack(alignment: .top, spacing: 24) {
-                            VitalCell(tag: "skin temp",
-                                      value: latestTemp?.skin_temp.map { String(format: "%.1f", $0) } ?? "–",
-                                      unit: "°c",
-                                      series: recentTemperatures,
-                                      detail: latestTemp.map { latestLabel(date: s.wakeYmd($0)) },
-                                      action: { vital = .temp })
-                            VitalCell(tag: "blood o₂", value: f(latestOxygen?.spo2_mean), unit: "%",
-                                      series: recentOxygen,
-                                      detail: latestOxygen.map { latestLabel(date: s.wakeYmd($0)) },
-                                      action: { vital = .oxygen })
-                        }
-
-                        if let debt = s.sleepDebt {
-                            ObsRule()
-                            SleepDebtCard(debt: debt) { showSleepDebt = true }
-                        }
-
-                        // Torch build: Oura's own illness model. Otherwise the shared
-                        // core's baseline comparison over the same four biomarkers.
-                        if let radar = s.symptomRadar, radar.available {
-                            ObsRule()
-                            IllnessCard(illness: radar)
-                        }
-
-                        // Cardiovascular estimates belong together: vascular age/PWV
-                        // from raw PPG plus the demographic VO₂max estimate.
-                        if s.cardio?.vascular_age != nil || s.fitness?.vo2max != nil {
-                            ObsRule()
-                            ObsTag("cardiovascular", icon: "heart.fill")
-                            VStack(spacing: 12) {
-                                if let cv = s.cardio, let va = cv.vascular_age {
-                                    ObsStat(label: "vascular age", value: String(format: "%.1f yr", va))
-                                    if let ca = cv.chronological_age { ObsStat(label: "vs your age", value: relAge(va - ca)) }
-                                    if let pwv = cv.pwv_ms { ObsStat(label: "pulse-wave velocity", value: String(format: "%.2f m/s", pwv)) }
-                                    if let seg = cv.segments { ObsStat(label: "segments analysed", value: "\(seg)") }
-                                }
-                                if let vo = s.fitness?.vo2max {
-                                    ObsStat(label: "vo₂max estimate", value: String(format: "%.1f ml/kg/min", vo))
-                                }
-                            }
-                        }
-
-                        // browse every day → per-day detail (sleep + activity)
-                        if !s.days.isEmpty {
-                            ObsRule()
-                            Button { showAllDays = true } label: {
-                                HStack {
-                                    ObsTag("all days", icon: "calendar")
-                                    Text("\(s.days.count)").font(Obs.mono(11)).foregroundStyle(Obs.muted)
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Obs.trace)
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                        }
-
-                        // nights the shared brain withheld because the ring clock could not
-                        // be resolved unambiguously (missing anchor, accelerated counter, or
-                        // multi-reboot stall)
-                        if let warnings = s.clock?.warnings, !warnings.isEmpty {
-                            ObsTag("ring clock", icon: "clock.badge.exclamationmark")
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(warnings, id: \.self) { w in
-                                    Text("• \(w)").font(Obs.mono(11)).foregroundStyle(Obs.bad)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-
-                        // on-device model failures (empty unless a torch model genuinely
-                        // failed — a missing bundle or an inference error, not just no data)
-                        if !s.modelErrors.isEmpty {
-                            ObsTag("on-device models", icon: "exclamationmark.triangle")
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(s.modelErrors, id: \.self) { e in
-                                    Text("• \(e)").font(Obs.mono(11)).foregroundStyle(Obs.bad)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-
-                        // device & data health
-                        ObsRule()
-                        ObsTag("device", icon: "cpu")
-                        VStack(spacing: 10) {
-                            ObsStat(label: "serial", value: s.device?.serial ?? "–")
-                            ObsStat(label: "firmware", value: s.device?.firmware ?? "–")
-                            ObsStat(label: "battery",
-                                    value: s.device?.battery_pct.map { pct in
-                                        if let rec = s.device?.battery_recorded {
-                                            return "\(pct)% (\(rec))"
-                                        }
-                                        return "\(pct)%"
-                                    } ?? "–",
-                                    accent: (s.device?.battery_pct ?? 100) < 20 ? Obs.bad : Obs.ink)
-                            if let raw = s.device?.raw_events ?? s.device?.total_events {
-                                ObsStat(label: "events",
-                                        value: s.device?.decoded_events.map { "\(raw) raw · \($0) decoded" } ?? "\(raw)")
-                            }
-                            ObsStat(label: "synced",
-                                    value: s.device.flatMap { d in d.synced.map { "\($0) \(d.synced_hm ?? "")" } } ?? "–")
-                        }
-                        BuildStamp(prefix: s.device?.days_of_data.map { span in
-                            let obs = s.device?.observed_days.map { " (\($0) observed)" } ?? ""
-                            return "\(String(format: "%.0f", span)) days\(obs) · \(s.device?.nights ?? s.nights.count) nights"
-                        })
-                    }
-                }
-                .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 24)
-            }
+    private func content(_ s: Summary) -> some View {
+        HealthTabs(summary: s, ring: ring,
+                   isUpdating: isRefreshingSummary, updateText: modelProgress.label,
+                   showRing: { showSync = true }, showProfile: { showProfile = true })
     }
+
 }
 
 /// Which build is actually on this phone. A sideloaded app has no App Store version

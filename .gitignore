@@ -34,7 +34,17 @@ local/
 profile.json
 feature_modes.json
 nssa_cache.json
+sleep_calendar.json
+calendar_offsets.json
+bedtime_overrides.json
+health-import*.json
+summary-cache.json
+metric-audit.json
 
 # Python research/test bytecode
 __pycache__/
 apps/ios/OuraApp/project-model-validation.yml
+apps/ios/OuraApp/project-adhoc.yml
+apps/ios/OuraApp/project-live.yml
+*.mobileprovision
+*.p12

@@ -47,6 +47,7 @@ struct NightRow: Codable, Identifiable {
     var start: String?; var end: String?
     // supplied by the shared brain: the morning you woke (day the night belongs to),
     // absolute bounds, and how the ring clock was tied to wall time for this night.
+    var timezone_id: String? = nil
     var wake_ymd: String?; var start_unix: Int64?; var end_unix: Int64?; var clock_source: String?
     var in_bed_h: Double?; var hrv_ms: Double?; var rhr: Double?
     var skin_temp: Double?; var spo2_mean: Double?
@@ -56,6 +57,8 @@ struct NightRow: Codable, Identifiable {
     var wake_pct: Double?; var efficiency: Double?
     var stages: [Int]? = nil
     var stages_full: [Int]? = nil
+    var oxygen_source: String? = nil
+    var signal_coverage_pct: Double? = nil
     var staging_source: String? = nil
     /// The official app's main chart: 30 s stages folded into 5-minute blocks.
     var stages_5min: [Int]? = nil
@@ -159,10 +162,23 @@ enum JSONValue: Codable {
 }
 
 struct DailyStat: Codable { var active_kcal: Double?; var total_kcal: Double?; var steps: Double?; var distance_m: Double? }
+struct ActivityMinutes: Codable {
+    var active_min: Int; var light_min: Int; var peak_met: Double
+}
+struct MovementPeriod: Codable, Identifiable {
+    var day: String; var start: String; var end: String; var duration_min: Int; var mean_met: Double; var source: String
+    var id: String { day + start }
+    var label: String { mean_met >= 3 ? "Active movement" : "Light movement" }
+}
 struct Profile: Codable { var sex: String?; var age: Double?; var height_m: Double?; var weight_kg: Double?; var ring_size: Double? }
 // a detected activity session (on-device automatic_activity_detection)
 struct WorkoutSession: Identifiable, Codable {
     let start: String; let end: String; let durationMin: Int; let label: String; let isWorkout: Double
+    var externalID: String? = nil
+    var startUnix:Double? = nil
+    var endUnix:Double? = nil
+    var activeKcal: Double? = nil
+    var contributionByDay: [String:Double]? = nil
     var id: String { start + label }
     var dayLabel: String { String(start.prefix(10)) }      // YYYY-MM-DD
     var startHM: String { String(start.suffix(5)) }        // HH:MM
@@ -179,6 +195,9 @@ struct SleepDebtDay: Codable, Identifiable {
     var id: String { date }
 }
 struct SleepDebtSummary: Codable {
+    var personal_average_h: Double? = nil
+    var baseline_days: Int? = nil
+    var need_personalized: Bool? = nil
     var debt_min: Double = 0
     var recent_shortfall_min: Double = 0
     var valid: Bool = false
@@ -291,16 +310,24 @@ struct UndatedNight: Codable {
     var captured_unix: Int64?; var source: String?
     var reason: String?; var recoverable: Bool?
 }
+struct ActivitySample: Codable { var unix: Int64; var met: Double; var kcal: Double; var ringObserved: Bool? = nil }
+struct MovementTotal { var moving: Int; var inactive: Int; var active: Int }
+
 struct Summary: Codable {
     var analysis_digest: String? = nil
     var analysis_version: Int? = nil
     var digest: String?
     var device: Device?
     var nights: [NightRow] = []
+    var calendar_offsets: [CalendarHistory.Span] = []
     var clock: ClockDiag?
     var vitals = Vitals()
+    var activity_samples: [ActivitySample] = []
     var activity_profile: [String: [Double]] = [:]   // date → 96 × 15-min mean MET-above-rest
     var activity_daily: [String: DailyStat] = [:]     // date → steps / active-kcal / total-kcal
+    var energy_sources: [String:String] = [:]
+    var activity_minutes: [String: ActivityMinutes] = [:]
+    var movement_periods: [MovementPeriod] = []
     var profile: Profile?
     var cardio: Cardio?
     var fitness: Fitness?
@@ -315,9 +342,9 @@ struct Summary: Codable {
     // `workouts`/`modelErrors` are filled on-device (not in the FFI JSON), so keep them
     // out of decoding.
     enum CodingKeys: String, CodingKey {
-        case analysis_digest, analysis_version
+        case analysis_digest, analysis_version, calendar_offsets
         case digest, device, nights, clock, vitals, activity_profile, activity_daily, profile, cardio, fitness, error
-        case symptoms
+        case symptoms, activity_minutes, movement_periods, activity_samples
         case sleepDebt = "sleep_debt"
     }
     init() {}
@@ -332,8 +359,12 @@ struct Summary: Codable {
         digest = try? c.decodeIfPresent(String.self, forKey: .digest)
         device = try? c.decodeIfPresent(Device.self, forKey: .device)
         nights = (try? c.decodeIfPresent([NightRow].self, forKey: .nights)) ?? []
+        calendar_offsets = (try? c.decodeIfPresent([CalendarHistory.Span].self, forKey: .calendar_offsets)) ?? []
         clock = try? c.decodeIfPresent(ClockDiag.self, forKey: .clock)
         vitals = (try? c.decodeIfPresent(Vitals.self, forKey: .vitals)) ?? Vitals()
+        activity_samples = (try? c.decodeIfPresent([ActivitySample].self, forKey: .activity_samples)) ?? []
+        activity_minutes = (try? c.decodeIfPresent([String: ActivityMinutes].self, forKey: .activity_minutes)) ?? [:]
+        movement_periods = (try? c.decodeIfPresent([MovementPeriod].self, forKey: .movement_periods)) ?? []
         activity_profile = (try? c.decodeIfPresent([String: [Double]].self, forKey: .activity_profile)) ?? [:]
         activity_daily = (try? c.decodeIfPresent([String: DailyStat].self, forKey: .activity_daily)) ?? [:]
         profile = try? c.decodeIfPresent(Profile.self, forKey: .profile)
@@ -348,6 +379,20 @@ struct Summary: Codable {
 }
 
 extension Summary {
+    func calendar(at date: Date) -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        let unix = Int64(date.timeIntervalSince1970)
+        if let span = calendar_offsets.first(where: { $0.from <= unix && unix < $0.until }) {
+            cal.timeZone = TimeZone(identifier: span.zone) ?? TimeZone(secondsFromGMT: span.seconds) ?? .current
+        } else { cal.timeZone = .current }
+        return cal
+    }
+    func calendar(forDay day: String) -> Calendar {
+        if let id = night(forDay: day)?.timezone_id, let zone = TimeZone(identifier: id) {
+            var cal = Calendar(identifier: .gregorian); cal.timeZone = zone; return cal
+        }
+        return calendar(at: (HealthDisplay.date(day) ?? Date()).addingTimeInterval(12 * 3600))
+    }
     /// Whichever Symptom Radar this build has: the on-device torch model when the
     /// `.ptl` is bundled, the shared core's baseline comparison otherwise.
     var symptomRadar: IllnessResult? {
@@ -380,6 +425,8 @@ extension Summary {
     // the home hero and AllDaysView iterate.
     var days: [String] {
         var set = Set(activity_profile.keys)
+        set.formUnion(activity_daily.keys)
+        set.formUnion(workouts.map(\.dayLabel))
         for n in nights { if let w = wakeYmd(n) { set.insert(w) } }
         return set.sorted(by: >)
     }
@@ -392,21 +439,47 @@ extension Summary {
         return nights.first { $0.ymd == nil && ($0.date ?? "").hasSuffix(String(day.suffix(5))) }
     }
     func workoutsOn(_ day: String) -> [WorkoutSession] {
-        workouts.filter { $0.isWorkout >= 0.5 && $0.dayLabel == day }
+        let formatter=DateFormatter();formatter.locale=Locale(identifier:"en_US_POSIX");formatter.dateFormat="yyyy-MM-dd HH:mm"
+        let cal = calendar(forDay: day); formatter.timeZone = cal.timeZone
+        guard let lower=formatter.date(from:day+" 00:00"),let upper=cal.date(byAdding:.day,value:1,to:lower) else { return [] }
+        return workouts.filter { workout in
+            guard workout.isWorkout >= 0.5 else { return false }
+            if workout.dayLabel == day { return true }
+            let start=workout.startUnix.map{Date(timeIntervalSince1970:$0)} ?? formatter.date(from:workout.start)
+            guard let start else { return false }
+            let end=workout.endUnix.map{Date(timeIntervalSince1970:$0)} ?? start.addingTimeInterval(Double(workout.durationMin)*60)
+            return start < upper && end > lower
+        }
+    }
+
+    func naps(forDay day: String) -> [NightRow] {
+        guard let main = night(forDay: day) else { return [] }
+        var seen = Set<String>()
+        return nights.filter { n in
+            guard wakeYmd(n) == day, n.id != main.id, n.durationS >= 20 * 60,
+                  seen.insert(n.stagingKey).inserted else { return false }
+            if let a = n.start_unix, let b = n.end_unix,
+               let ma = main.start_unix, let mb = main.end_unix { return b <= ma || a >= mb }
+            return true
+        }.sorted { ($0.start_unix ?? 0) < ($1.start_unix ?? 0) }
     }
 
     /// One value per wake-date (longest night wins), oldest first — feeds vital trend charts.
     func nightlySeries(_ pick: (NightRow) -> Double?) -> [DatedVital] {
-        var byDay: [String: (dur: Double, value: Double)] = [:]
+        var byDay: [String: NightRow] = [:]
         for night in nights {
-            guard let value = pick(night), value.isFinite else { continue }
             guard let day = wakeYmd(night) ?? night.ymd else { continue }
             let dur = night.in_bed_h ?? 0
-            if byDay[day] == nil || dur > byDay[day]!.dur {
-                byDay[day] = (dur, value)
+            if byDay[day] == nil || dur > (byDay[day]?.in_bed_h ?? 0) {
+                byDay[day] = night
             }
         }
-        return byDay.keys.sorted().map { DatedVital(date: $0, value: byDay[$0]!.value) }
+        // Choose the main sleep before checking its metric. A populated nap must
+        // never fill a missing main-sleep measurement under a nightly label.
+        return byDay.keys.sorted().compactMap { day in
+            guard let night = byDay[day], let value = pick(night), value.isFinite else { return nil }
+            return DatedVital(date: day, value: value)
+        }
     }
 }
 
@@ -417,7 +490,7 @@ struct DatedVital: Identifiable {
 }
 
 enum VitalKind: String, Identifiable, CaseIterable {
-    case hrv, heartRate, temp, oxygen
+    case hrv, heartRate, temp, oxygen, typicalHeartRate
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -425,13 +498,14 @@ enum VitalKind: String, Identifiable, CaseIterable {
         case .heartRate: return "heart rate"
         case .temp: return "skin temp"
         case .oxygen: return "blood o₂"
+        case .typicalHeartRate: return "typical heart rate"
         }
     }
     var unit: String {
         switch self {
         case .hrv: return "ms"
-        case .heartRate: return "bpm"
-        case .temp: return "°c"
+        case .heartRate, .typicalHeartRate: return "bpm"
+        case .temp: return "°F"
         case .oxygen: return "%"
         }
     }
@@ -441,6 +515,7 @@ enum VitalKind: String, Identifiable, CaseIterable {
         case .heartRate: return "Hour by hour from the beats the ring recorded, plus the nightly minimum resting rate"
         case .temp: return "Nightly skin temperature"
         case .oxygen: return "Nightly average blood oxygen"
+        case .typicalHeartRate: return "Average heart rate during your main sleep"
         }
     }
     var decimals: Int {
@@ -450,8 +525,16 @@ enum VitalKind: String, Identifiable, CaseIterable {
         switch self {
         case .hrv: return s.nightlySeries(\.hrv_ms)
         case .heartRate: return s.nightlySeries(\.rhr)
-        case .temp: return s.nightlySeries(\.skin_temp)
+        case .temp: return s.nightlySeries(\.skin_temp).map { DatedVital(date: $0.date, value: $0.value * 1.8 + 32) }
         case .oxygen: return s.nightlySeries(\.spo2_mean)
+        case .typicalHeartRate:
+            return s.days.sorted().compactMap { day in
+                guard let n=s.night(forDay:day) else { return nil }
+                let timed=n.series_t?.hr.compactMap { $0.count > 1 ? $0[1] : nil } ?? []
+                let values=(timed.isEmpty ? (n.series?.hr ?? []) : timed).filter { $0.isFinite && $0 > 0 }
+                guard !values.isEmpty else { return nil }
+                return DatedVital(date:day,value:values.reduce(0,+)/Double(values.count))
+            }
         }
     }
     func baseline(in s: Summary) -> Double? {
@@ -464,7 +547,7 @@ enum VitalKind: String, Identifiable, CaseIterable {
     var goodWhenPositive: Bool {
         switch self {
         case .hrv, .oxygen: return true
-        case .heartRate, .temp: return false
+        case .heartRate, .temp, .typicalHeartRate: return false
         }
     }
 }
@@ -530,6 +613,27 @@ extension Summary {
             }
         }
 
+        // Real minute observations replace zero-filled profile slots. Missing and
+        // future buckets stay absent, and imported workout energy shares this series.
+        if !activity_samples.isEmpty {
+            var buckets:[Int:(sum:Double,count:Int)]=[:]
+            let next=nextDay(after:day)
+            for sample in activity_samples where Double(sample.unix) <= now.timeIntervalSince1970 {
+                let date=Date(timeIntervalSince1970:Double(sample.unix)),key=HealthDisplay.dayKey(date, calendar: calendar(at: date))
+                guard key == day || key == next else { continue }
+                let c=calendar(at: date).dateComponents([.hour,.minute],from:date)
+                let minute=(c.hour ?? 0)*60+(c.minute ?? 0)+(key == day ? 0 : 1440)
+                let bin=minute/15
+                let old=buckets[bin] ?? (0,0)
+                buckets[bin]=(old.sum+max(0,sample.met-1),old.count+1)
+            }
+            points=buckets.keys.sorted().compactMap { bin in
+                let hour=(Double(bin)+0.5)/4
+                guard hour >= wake-0.25 && hour <= end else { return nil }
+                return TimedActivityPoint(hour:hour,met:buckets[bin]!.sum/Double(buckets[bin]!.count))
+            }
+        }
+
         return WakingActivityTimeline(
             startHour: wake,
             endHour: end,
@@ -537,7 +641,7 @@ extension Summary {
             startCaption: "wake \(clockLabel(wake))",
             endCaption: endIsNow
                 ? "now \(clockLabel(end))"
-                : "\(observedBed == nil ? "estimated bed" : "bed") \(clockLabel(end))"
+                : "\(observedBed == nil ? "bed" : "bed") \(clockLabel(end))"
         )
     }
 }
@@ -638,8 +742,31 @@ enum BedtimeOverrideStore {
         if deltaStartMin > 720 { deltaStartMin -= 1440 }
         if deltaStartMin < -720 { deltaStartMin += 1440 }
         let spanMin = newEndMin > newStartMin ? (newEndMin - newStartMin) : (newEndMin + 1440 - newStartMin)
-        let startDs = baseStartDs + Int64(deltaStartMin) * 600
-        let endDs = startDs + Int64(max(30, min(1200, spanMin))) * 600
+        var startDs = baseStartDs + Int64(deltaStartMin) * 600
+        var endDs = startDs + Int64(max(30, min(1200, spanMin))) * 600
+        if let night, let unix = night.start_unix, let ds = night.start_ds,
+           let zone = night.timezone_id.flatMap(TimeZone.init(identifier:)) {
+            var cal = Calendar(identifier: .gregorian); cal.timeZone = zone
+            let rawDate = Date(timeIntervalSince1970: Double(unix) + Double(baseStartDs - ds) / 10)
+            func setting(_ minutes: Int, on date: Date) -> Date? {
+                var parts = cal.dateComponents([.year, .month, .day], from: date)
+                parts.hour = minutes / 60; parts.minute = minutes % 60; parts.second = 0
+                return cal.date(from: parts)
+            }
+            let candidates = (-1...1).compactMap { delta in
+                cal.date(byAdding: .day, value: delta, to: rawDate).flatMap { setting(newStartMin, on: $0) }
+            }
+            if let begin = candidates.min(by: { abs($0.timeIntervalSince(rawDate)) < abs($1.timeIntervalSince(rawDate)) }),
+               var finish = setting(newEndMin, on: begin) {
+                if finish <= begin, let next = cal.date(byAdding: .day, value: 1, to: begin), let end = setting(newEndMin, on: next) { finish = end }
+                let duration = finish.timeIntervalSince(begin)
+                guard (1800...72000).contains(duration) else {
+                    throw NSError(domain: "BedtimeAdjustment", code: 1, userInfo: [NSLocalizedDescriptionKey: "Choose a sleep window between 30 minutes and 20 hours."])
+                }
+                startDs = baseStartDs + Int64((begin.timeIntervalSince(rawDate) * 10).rounded())
+                endDs = startDs + Int64((duration * 10).rounded())
+            }
+        }
         let entry = Entry(start_ds: startDs, end_ds: endDs, start: startHM, end: endHM)
         map[key] = entry
         if let rawStart = night?.raw_start_ds ?? night?.start_ds {
@@ -661,5 +788,17 @@ enum BedtimeOverrideStore {
             }
         }
         try write(map, dbPath: dbPath)
+    }
+}
+
+extension Summary {
+    func activityAmounts(for day: String) -> ActivityMinutes? {
+        if let exact = activity_minutes[day] { return exact }
+        guard let profile = activity_profile[day], !profile.isEmpty,
+              profile.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
+        let bucket = 1440.0 / Double(profile.count)
+        return ActivityMinutes(active_min: Int((Double(profile.filter { $0 >= 2 }.count) * bucket).rounded()),
+                               light_min: Int((Double(profile.filter { $0 >= 0.5 && $0 < 2 }.count) * bucket).rounded()),
+                               peak_met: (profile.max() ?? 0) + 1)
     }
 }

@@ -31,7 +31,7 @@ fn main() {
     let value = if what == "hourly_hr" {
         oura_summary::hourly_hr::hourly_hr(Path::new(&db), tz, 0)
     } else {
-        oura_summary::build_summary(Path::new(&db), tz, &oura_summary::NoModelRunner)
+        oura_summary::build_summary(Path::new(&db), tz, &oura_summary::SignalModelRunner)
     };
     match value {
         Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),

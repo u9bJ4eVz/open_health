@@ -20,7 +20,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only (no iPad multitasking orientation reqs)
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_ENTITLEMENTS: OuraApp.entitlements
-    DEVELOPMENT_TEAM: "BQ6Z84B8L5"
+    DEVELOPMENT_TEAM: ""
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
     STRING_CATALOG_GENERATE_SYMBOLS: YES
@@ -40,11 +40,19 @@ targets:
         OTHER_LDFLAGS: [-lsqlite3]
     sources:
       - path: OuraApp.swift
+      - path: HealthTabs.swift
+      - path: HealthDayPicker.swift
+      - path: HealthDisplay.swift
+      - path: HealthSources.swift
+      - path: HealthImport.swift
+      - path: MetricAudit.swift
       - path: Models.swift
+      - path: CalendarHistory.swift
       - path: Core.swift
       - path: WorkCoordinator.swift
       - path: Components.swift
       - path: Reports.swift
+      - path: SleepAnalysis.swift
       - path: DayExport.swift
       - path: RawData.swift
       - path: ResearchExport.swift
@@ -67,6 +75,18 @@ targets:
       - framework: ../OuraCore.xcframework
         embed: false
 
+  OuraAppUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: OuraApp
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: OuraApp
+
   OuraAppTests:
     type: bundle.unit-test
     platform: iOS
@@ -84,4 +104,4 @@ schemes:
       targets:
         OuraApp: all
     test:
-      targets: [OuraAppTests]
+      targets: [OuraAppTests, OuraAppUITests]

@@ -802,6 +802,15 @@ final class RingSync: ObservableObject {
 
     /// Render Rust-side progress into the status line.
     private func showProgress(stage: String, bytesLeft: UInt64, events: UInt32) {
+        if stage.hasPrefix("battery ") {
+            let parts=stage.split(separator:" ")
+            if parts.count == 3,let percent=Int(parts[1]),let charging=Int(parts[2]) {
+                UserDefaults.standard.set(percent,forKey:"ring.liveBattery")
+                UserDefaults.standard.set(charging,forKey:"ring.chargingProgress")
+                UserDefaults.standard.set(Date().timeIntervalSince1970,forKey:"ring.batteryChecked")
+            }
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if stage != progressStage || now - progressLogAt >= 10 || (bytesLeft == 0 && events > 0) {
             dlog("progress", "run=\(runID) stage=\(stage) bytesLeft=\(bytesLeft) committedEvents=\(events)")

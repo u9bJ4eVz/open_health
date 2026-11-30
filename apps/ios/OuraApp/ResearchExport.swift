@@ -16,7 +16,7 @@ struct ResearchExportView: View {
         Option(id: "sleep_movement_30s", title: "Movement during sleep", detail: "Accelerometer statistics per 30 s window"),
         Option(id: "motion_30s", title: "Movement and posture", detail: "Mean x/y/z and seconds moving per 30 s, day and night"),
         Option(id: "spo2_raw", title: "SpO2 raw ratio", detail: "Red/infrared ratio and perfusion index"),
-        Option(id: "skin_temperature", title: "Skin temperature", detail: "Every reading, in °C"),
+        Option(id: "skin_temperature", title: "Skin temperature", detail: "Raw readings in original sensor units (Celsius in the CSV)"),
     ]
 
     @State private var start: Date = Self.defaultStart()

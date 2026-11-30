@@ -12,11 +12,14 @@
 //! *render* it: web `dashboard/web/app.js`, iOS `apps/ios/OuraApp/OuraApp.swift`. See
 //! `docs/clients-web-and-ios.md`.
 
+mod activity_periods;
 pub mod hourly_hr;
 pub mod research_export;
 pub mod ring_time;
 pub mod sleep_score;
 pub mod symptoms;
+mod sleep_history;
+mod calendar;
 
 /// An unanchored ring-clock epoch at least this long is worth a warning.
 const UNANCHORED_WARN_H: f64 = 12.0;
@@ -103,6 +106,15 @@ pub struct NoModelRunner;
 impl ModelRunner for NoModelRunner {
     fn run(&self, _: ModelInputs) -> ModelOutputs {
         ModelOutputs::default()
+    }
+}
+
+/// Existing deterministic sleep estimator for native builds without private models.
+/// Ring-authored stages still take priority over these explicitly labeled estimates.
+pub struct SignalModelRunner;
+impl ModelRunner for SignalModelRunner {
+    fn run(&self, input: ModelInputs) -> ModelOutputs {
+        ModelOutputs { sleep_batch: stage_nights_from_signals(input.db, input.sleep_ranges), ..Default::default() }
     }
 }
 
@@ -530,7 +542,7 @@ fn nightly_skin_temp(temps_c: &[f64]) -> Option<f64> {
 }
 
 // ── per-night signal accumulation ────────────────────────────────────────────
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Night {
     start_ds: i64,
     end_ds: i64,
@@ -1282,6 +1294,15 @@ pub fn stage_night_from_signals(
     smooth_stages(&refined, 5)
 }
 
+/// Fraction of epochs supported by nearby recorded heart-rate AND motion samples.
+fn signal_coverage_pct(start: i64, end: i64, hr: &[(i64,f64)], motion: &[(i64,f64)]) -> f64 {
+    if end <= start { return 0.0; }
+    let epochs: Vec<i64> = (start..end).step_by(300).collect();
+    let covered = epochs.iter().filter(|&&ds| hr.iter().any(|p| (p.0-ds).abs() <= 9000)
+        && motion.iter().any(|p| (p.0-ds).abs() <= 9000)).count();
+    covered as f64 / epochs.len() as f64 * 100.0
+}
+
 /// Fallback batch stager for desktop/CLI runs when the proprietary `.pt` model is
 /// unavailable on the machine. Reads nocturnal `hrv_event` (`0x5d`) and `motion_event`
 /// (`0x47`) streams from `db` and returns the same JSON batch shape as `run_sleep_model.py`.
@@ -1291,13 +1312,15 @@ pub fn stage_nights_from_signals(db: &Path, sleep_ranges: &[[i64; 3]]) -> Option
     }
     let store = Store::open_read_only(db).ok()?;
     let events = store.decoded_events().ok()?;
+    let clock = RingClock::from_events(&events);
     let mut results = Vec::with_capacity(sleep_ranges.len());
     for &[start_ds, end_ds, captured_unix] in sleep_ranges {
         let mut hr_t = Vec::new();
         let mut hrv_t = Vec::new();
         let mut motion_t = Vec::new();
-        for (ds, tag, jstr, _cu) in &events {
-            if *ds < start_ds - 600 || *ds > end_ds + 600 {
+        for (ds, tag, jstr, cu) in &events {
+            if *ds < start_ds - 600 || *ds > end_ds + 600
+                || (clock.unix_s(*ds, *cu) - clock.unix_s(*ds, captured_unix)).abs() > 300.0 {
                 continue;
             }
             if *tag == 0x5d {
@@ -1321,6 +1344,16 @@ pub fn stage_nights_from_signals(db: &Path, sleep_ranges: &[[i64; 3]]) -> Option
         hr_t.sort_by_key(|&(ds, _)| ds);
         hrv_t.sort_by_key(|&(ds, _)| ds);
         motion_t.sort_by_key(|&(ds, _)| ds);
+        // Require real physiology and movement over most of the night. Brief dropouts
+        // are interpolated by the existing estimator, not mistaken for an absent night.
+        let span = end_ds - start_ds;
+        let broad = |points: &Vec<(i64, f64)>| points.len() >= 12
+            && points.last().unwrap().0 - points.first().unwrap().0 >= span * 3 / 4;
+        if span <= 0 || !broad(&hr_t) || !broad(&motion_t) {
+            results.push(Value::Null); continue;
+        }
+        let coverage = signal_coverage_pct(start_ds,end_ds,&hr_t,&motion_t);
+        if coverage < 80.0 { results.push(Value::Null); continue; }
         let stages = stage_night_from_signals(start_ds, end_ds, &hr_t, &hrv_t, &motion_t);
         if stages.is_empty() {
             results.push(Value::Null);
@@ -1343,6 +1376,7 @@ pub fn stage_nights_from_signals(db: &Path, sleep_ranges: &[[i64; 3]]) -> Option
             "rem_pct": pct(3),
             "wake_pct": pct(4),
             "source": "signals",
+            "signal_coverage_pct": coverage.round(),
             "stages": stages,
         }));
     }
@@ -2076,6 +2110,7 @@ pub fn build_summary(
     runner: &dyn ModelRunner,
 ) -> Result<Value> {
     let tz = tz.into().0;
+    let local_clock = calendar::CalendarOffsets::read(db);
     anyhow::ensure!(
         tz.is_finite() && (-24.0..=24.0).contains(&tz),
         "invalid UTC offset"
@@ -2441,7 +2476,11 @@ pub fn build_summary(
     // The ring scores its own hypnogram; use it for any night the model runner did not
     // cover — which, in a model-free build, is every night.
     for (start_ds, hypnogram) in ring_hypnograms(&ring_sleeps, &nights, unix_s_at) {
-        hyps.entry(start_ds).or_insert(hypnogram);
+        match hyps.entry(start_ds) {
+            std::collections::hash_map::Entry::Occupied(mut e) if e.get()["source"] == "signals" => { e.insert(hypnogram); }
+            std::collections::hash_map::Entry::Vacant(e) => { e.insert(hypnogram); }
+            _ => {}
+        }
     }
 
     nights.sort_by(|a, b| {
@@ -2467,10 +2506,6 @@ pub fn build_summary(
     };
 
     let mut nights_json = Vec::new();
-    let mut asleep_by_day: std::collections::BTreeMap<i64, i32> = Default::default();
-    let mut incomplete_sleep_days = std::collections::BTreeSet::new();
-    // (wake date, biomarkers) per night, oldest first — the Symptom Radar input.
-    let mut nightly_biomarkers: Vec<(String, symptoms::NightBiomarkers)> = Vec::new();
     // Causal personal baselines for the sleep score's physiology component: for each
     // main sleep (>= MIN_BASELINE_SLEEP_DS), only strictly preceding main-sleep nights
     // (`end_unix <= start_unix`) in resolved chronological order may contribute. Naps
@@ -2479,8 +2514,10 @@ pub fn build_summary(
     // self-inclusion or future-data leakage.
     let mut prior_main_rhr: Vec<(f64, f64)> = Vec::new();
     let mut prior_main_hrv: Vec<(f64, f64)> = Vec::new();
-    for nt in &nights {
-        let hyp = hyps.get(&(nt.start_ds, nt.captured_unix));
+    for original in &nights {
+        let mut owned = original.clone();
+        let nt = &owned;
+        let hyp = hyps.get(&(original.start_ds, original.captured_unix));
         let raw_stages: Vec<i64> = hyp
             .and_then(|h| h["stages"].as_array())
             .map(|s| s.iter().filter_map(|x| x.as_i64()).collect())
@@ -2511,24 +2548,28 @@ pub fn build_summary(
                 nt.end_ds,
             );
         }
+        if !owned.manual_bedtime {
+            if let Some(end) = sleep_history::active_wake_end(owned.start_ds, owned.end_ds, &full_stages, &owned.motion_t) {
+                let keep = (((end-owned.start_ds) as f64 / (owned.end_ds-owned.start_ds) as f64) * full_stages.len() as f64).round() as usize;
+                full_stages.truncate(keep);
+                owned.end_ds = end;
+                owned.hr_t.retain(|(t,_)| *t <= end); owned.hrv_t.retain(|(t,_)| *t <= end);
+                owned.temp_t.retain(|(t,_)| *t <= end); owned.spo2_t.retain(|(t,_)| *t <= end);
+                owned.motion_t.retain(|(t,_)| *t <= end);
+                owned.hr = owned.hr_t.iter().map(|(_,v)| *v).collect();
+                owned.rmssd = owned.hrv_t.iter().map(|(_,v)| *v).collect();
+                owned.temp = owned.temp_t.iter().map(|(_,v)| *v).collect();
+                owned.spo2 = owned.spo2_t.iter().map(|(_,v)| *v).collect();
+                owned.motion = owned.motion_t.iter().map(|(_,v)| *v).collect();
+            }
+        }
+        let nt = &owned;
         let valid_stage_count = full_stages.iter().filter(|c| (1..=4).contains(*c)).count();
-        let (deep_pct_val, light_pct_val, rem_pct_val, wake_pct_val) = if valid_stage_count > 0
-            && full_stages.contains(&1)
-            && hyp.and_then(|h| h["deep_pct"].as_f64()).unwrap_or(0.0) == 0.0
-        {
-            let pct_of = |code: i64| -> Value {
-                let c = full_stages.iter().filter(|&&x| x == code).count();
-                json!(((c as f64 / valid_stage_count as f64) * 100.0).round() as i64)
-            };
-            (pct_of(1), pct_of(2), pct_of(3), pct_of(4))
-        } else {
-            (
-                hyp.map(|h| h["deep_pct"].clone()).unwrap_or(Value::Null),
-                hyp.map(|h| h["light_pct"].clone()).unwrap_or(Value::Null),
-                hyp.map(|h| h["rem_pct"].clone()).unwrap_or(Value::Null),
-                hyp.map(|h| h["wake_pct"].clone()).unwrap_or(Value::Null),
-            )
+        let pct_of = |code: i64| -> Value {
+            if valid_stage_count == 0 { return Value::Null; }
+            json!((full_stages.iter().filter(|&&x| x == code).count() as f64 / valid_stage_count as f64 * 100.0).round())
         };
+        let (deep_pct_val, light_pct_val, rem_pct_val, wake_pct_val) = (pct_of(1), pct_of(2), pct_of(3), pct_of(4));
         let stage_cells = (!full_stages.is_empty()).then(|| downsample_codes(&full_stages, 120));
         let complete_staging =
             !full_stages.is_empty() && full_stages.iter().all(|c| (1..=4).contains(c));
@@ -2559,13 +2600,6 @@ pub fn build_summary(
             ]),
             _ => None,
         };
-        if !complete_staging {
-            incomplete_sleep_days.insert((end_unix as i64 + offset_seconds(tz)).div_euclid(86_400));
-        }
-        if asleep_s > 0 {
-            let wake_day = (end_unix as i64 + offset_seconds(tz)).div_euclid(86_400);
-            *asleep_by_day.entry(wake_day).or_default() += asleep_s;
-        }
         let raw_lowest_hr = {
             let lowest = nt.hr.iter().cloned().fold(f64::INFINITY, f64::min);
             lowest.is_finite().then_some(lowest)
@@ -2595,7 +2629,6 @@ pub fn build_summary(
         } else {
             None
         };
-        let wake_ymd = Some(ymd_label(end_unix, tz));
         // The official app's main hypnogram: the 30 s stages folded into 5-minute
         // blocks (Android `SleepPhaseConverter.aggregate30SecTo5Min`).
         let stages_5min = (oura_stages && !full_stages.is_empty())
@@ -2604,11 +2637,11 @@ pub fn build_summary(
         // epochs sit on the 30 s grid floor30(bedtime start), not on start_ds.
         let stages_t0_unix = hyp.and_then(|h| h["stages_t0_unix"].as_f64());
         let mut night_json = json!({
-            "date": date_label(start_unix, tz),
-            "ymd": ymd_label(start_unix, tz),
+            "date": date_label(start_unix, local_clock.hours(start_unix, tz)),
+            "ymd": ymd_label(start_unix, local_clock.hours(start_unix, tz)),
             // The morning you woke up: what the apps group a night under. Computed
             // here so the clients never have to guess it from the clock strings.
-            "wake_ymd": ymd_label(end_unix, tz),
+            "wake_ymd": ymd_label(end_unix, local_clock.hours(end_unix, tz)),
             "start_unix": start_unix.round() as i64,
             "end_unix": end_unix.round() as i64,
             "clock_source": clock.resolve(nt.end_ds, nt.captured_unix).source.label(),
@@ -2620,10 +2653,10 @@ pub fn build_summary(
             "raw_end_ds": nt.raw_end_ds,
             "bedtime_adjusted": nt.start_ds != nt.raw_start_ds || nt.end_ds != nt.raw_end_ds,
             "bedtime_manual": nt.manual_bedtime,
-            "raw_start": hm(raw_start_unix, tz),
-            "raw_end": hm(raw_end_unix, tz),
-            "start": hm(start_unix, tz),
-            "end": hm(end_unix, tz),
+            "raw_start": hm(raw_start_unix, local_clock.hours(raw_start_unix, tz)),
+            "raw_end": hm(raw_end_unix, local_clock.hours(raw_end_unix, tz)),
+            "start": hm(start_unix, local_clock.hours(start_unix, tz)),
+            "end": hm(end_unix, local_clock.hours(end_unix, tz)),
             "in_bed_h": ((nt.end_ds - nt.start_ds) as f64 / 10.0 / 3600.0 * 10.0).round() / 10.0,
             "hrv_ms": night_hrv,
             "rhr": night_rhr,
@@ -2633,9 +2666,10 @@ pub fn build_summary(
             "light_pct": light_pct_val,
             "rem_pct": rem_pct_val,
             "wake_pct": wake_pct_val,
-            "efficiency": hyp.map(|h| h["efficiency_pct"].clone()),
+            "efficiency": complete_staging.then(|| (asleep_s as f64 / in_bed_s * 100.0).round()),
             "stages": stage_cells,
             "staging_source": staging_source,
+            "signal_coverage_pct": hyp.and_then(|h| h.get("signal_coverage_pct")).cloned(),
             "staging_coverage_pct": coverage_pct,
             "staging_complete": complete_staging,
             "captured_unix": nt.captured_unix,
@@ -2683,6 +2717,7 @@ pub fn build_summary(
             }) } else { Value::Null },
             "breath_rate": night_breath.map(|b| (b * 10.0).round() / 10.0),
         });
+        night_json["timezone_id"] = json!(local_clock.zone(end_unix));
         night_json["stages_5min"] = json!(stages_5min);
         night_json["stages_t0_unix"] = json!(stages_t0_unix);
         nights_json.push(night_json);
@@ -2694,34 +2729,10 @@ pub fn build_summary(
                 prior_main_hrv.push((end_unix, hrv_mean));
             }
         }
-        if let Some(day) = wake_ymd.clone() {
-            nightly_biomarkers.push((
-                day,
-                symptoms::NightBiomarkers {
-                    skin_temp: nightly_skin_temp(&nt.temp),
-                    lowest_hr: night_rhr,
-                    hrv_ms: night_hrv,
-                    breath_rate: night_breath,
-                },
-            ));
-        }
     }
     nights_json.reverse();
-
-    asleep_by_day.retain(|day, _| !incomplete_sleep_days.contains(day));
-    let sleep_debt = sleep_debt_summary(&asleep_by_day);
-
-    // Symptom signs for the most recent night, judged against the nights before it.
-    // `nights` is oldest-first, so the last entry is tonight and everything before it
-    // is the baseline — tonight is deliberately excluded from its own comparison.
-    let symptoms = match nightly_biomarkers.split_last() {
-        Some(((date, tonight), history)) => {
-            let history: Vec<symptoms::NightBiomarkers> =
-                history.iter().map(|(_, marks)| *marks).collect();
-            symptoms::symptom_signs(*tonight, &history, date)
-        }
-        None => Value::Null,
-    };
+    let sleep_debt = sleep_debt_summary(&sleep_history::totals(&nights_json));
+    let symptoms = sleep_history::symptoms(&nights_json);
 
     let mut activity = activity_raw
         .as_ref()
@@ -2731,7 +2742,7 @@ pub fn build_summary(
     let mut prof_sum: std::collections::BTreeMap<String, [f64; 96]> = Default::default();
     let mut prof_cnt: std::collections::BTreeMap<String, [u32; 96]> = Default::default();
     let mut daily: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
-    let mut met_min: std::collections::BTreeMap<i64, f64> = Default::default();
+    let mut met_samples: std::collections::BTreeMap<i64, (f64, u32)> = Default::default();
     let weight = demo.weight_kg;
     // Resting daily expenditure via ecore's Schofield BMR (by age band + sex), instead
     // of the old flat `weight × 24` approximation. Added to active kcal for total kcal.
@@ -2756,31 +2767,34 @@ pub fn build_summary(
                 for (i, m) in met.iter().enumerate() {
                     let mv = m.as_f64().unwrap_or(1.0);
                     let unix = unix_s_at(*ds, *cu) + i as f64 * 60.0;
-                    let local = unix + tz * 3600.0;
-                    let day_idx = (local / 86400.0).floor() as i64;
-                    let (y, mo, dd) = civil(day_idx);
-                    let key = format!("{y:04}-{mo:02}-{dd:02}");
-                    let bucket = (((local - day_idx as f64 * 86400.0) / 86400.0) * 96.0)
-                        .floor()
-                        .clamp(0.0, 95.0) as usize;
-                    prof_sum.entry(key.clone()).or_insert([0.0; 96])[bucket] += (mv - 1.0).max(0.0);
-                    prof_cnt.entry(key.clone()).or_insert([0; 96])[bucket] += 1;
-                    let step_rate = if mv >= 7.0 {
-                        150.0
-                    } else if mv >= 2.5 {
-                        105.0
-                    } else {
-                        0.0
-                    };
-                    let e = daily.entry(key).or_insert((0.0, 0.0));
-                    e.0 += (mv - 1.0).max(0.0) * weight / 60.0;
-                    e.1 += step_rate;
-                    *met_min.entry((local / 60.0).floor() as i64).or_insert(0.0) +=
-                        (mv - 1.0).max(0.0);
+                    let local = unix;
+                    if !mv.is_finite() || mv < 0.0 { continue; }
+                    let sample = met_samples.entry((local / 60.0).floor() as i64).or_insert((0.0, 0));
+                    sample.0 += (mv - 1.0).max(0.0);
+                    sample.1 += 1;
                 }
             }
         }
     }
+    let utc_met = activity_periods::canonical(&met_samples);
+    let mut local_samples: std::collections::BTreeMap<i64, (f64,u32)> = Default::default();
+    for (&utc_minute, &above_rest) in &utc_met {
+        let unix = utc_minute as f64 * 60.0;
+        let minute = utc_minute + offset_seconds(local_clock.hours(unix, tz)) / 60;
+        let item = local_samples.entry(minute).or_insert((0.0,0)); item.0 += above_rest; item.1 += 1;
+        let day_idx = minute.div_euclid(1440);
+        let (y, mo, dd) = civil(day_idx);
+        let key = format!("{y:04}-{mo:02}-{dd:02}");
+        let bucket = minute.rem_euclid(1440) as usize / 15;
+        prof_sum.entry(key.clone()).or_insert([0.0; 96])[bucket] += above_rest;
+        prof_cnt.entry(key.clone()).or_insert([0; 96])[bucket] += 1;
+        let met = above_rest + 1.0;
+        let step_rate = if met >= 7.0 { 150.0 } else if met >= 2.5 { 105.0 } else { 0.0 };
+        let e = daily.entry(key).or_insert((0.0, 0.0));
+        e.0 += above_rest * weight / 60.0;
+        e.1 += step_rate;
+    }
+    let met_min = activity_periods::canonical(&local_samples);
     for sess in activity.iter_mut() {
         let (Some(start), Some(dur)) = (sess["start"].as_str(), sess["duration_min"].as_f64())
         else {
@@ -2809,7 +2823,7 @@ pub fn build_summary(
     let activity_daily: Value = daily
         .iter()
         .map(|(k, (act, steps))| {
-            let steps_r = (steps / 100.0).round() * 100.0;
+            let steps_r = activity_periods::step_estimate(*steps);
             // walking distance from steps via ecore's actinfo_steps_to_meters (0.762 m/step)
             let distance_m = oura_analysis::ported::metabolic::steps_to_meters(steps_r as u32);
             (
@@ -2819,11 +2833,24 @@ pub fn build_summary(
                     "total_kcal": (bmr_kcal_day + act).round(),
                     "steps": steps_r,
                     "distance_m": distance_m,
+                    "steps_source": "met_estimate",
                 }),
             )
         })
         .collect::<serde_json::Map<_, _>>()
         .into();
+    let activity_minutes: serde_json::Map<String, Value> = activity_periods::counts(&met_min)
+        .into_iter().map(|(day, (active, light, peak))| {
+            let (y, m, d) = civil(day);
+            (format!("{y:04}-{m:02}-{d:02}"), json!({"active_min": active, "light_min": light, "peak_met": peak}))
+        }).collect();
+    let movement_periods: Vec<Value> = activity_periods::periods(&met_min).into_iter().map(|p| {
+        let (y, m, d) = civil(p.start_minute.div_euclid(1440));
+        let day = format!("{y:04}-{m:02}-{d:02}");
+        json!({"day": day, "start": hm(p.start_minute as f64 * 60.0, 0.0),
+            "end": hm(p.end_minute as f64 * 60.0, 0.0), "duration_min": p.end_minute - p.start_minute,
+            "mean_met": (p.mean_met * 10.0).round() / 10.0, "source": "met_estimate"})
+    }).collect();
     let activity_profile: Value = prof_sum
         .iter()
         .map(|(k, sums)| {
@@ -3106,6 +3133,7 @@ pub fn build_summary(
         "device": device,
         "profile": demo.to_json(),
         "nights": nights_json,
+        "calendar_offsets": local_clock.json(),
         "sleep_debt": sleep_debt,
         // Model-free Symptom Radar: the same four biomarkers the torch illness model
         // eats, judged against the wearer's own baseline. Same JSON shape as
@@ -3117,6 +3145,9 @@ pub fn build_summary(
         "activity": activity,
         "activity_profile": activity_profile,
         "activity_daily": activity_daily,
+        "activity_minutes": activity_minutes,
+        "activity_samples": utc_met.iter().map(|(m, v)| json!({"unix": *m * 60, "met": v + 1.0, "kcal": v * weight / 60.0})).collect::<Vec<_>>(),
+        "movement_periods": movement_periods,
         "vitals": {
             "hrv": trend(&hrv_stat),
             "rhr": trend(&rhr_stat),
@@ -3133,6 +3164,45 @@ pub fn build_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_clusters_do_not_count_as_a_recorded_night() {
+        let points: Vec<(i64,f64)> = (0..6).chain(954..960).map(|i| (i*300,55.0)).collect();
+        assert!(signal_coverage_pct(0,288_000,&points,&points) < 20.0);
+    }
+
+    #[test]
+    fn native_signal_runner_populates_sleep_without_private_models() {
+        let db = std::env::temp_dir().join(format!("oura-native-signals-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        drop(Store::open(&db).unwrap());
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let captured = 1_792_800_000i64;
+        let start = 10_000i64; let end = start + 288_000;
+        let insert = |tag: i64, name: &str, ds: i64, payload: Value| {
+            c.execute("INSERT INTO events (serial,tag,name,ring_timestamp,body,decoded_json,captured_unix) VALUES ('T',?1,?2,?3,?4,?5,?6)",
+                rusqlite::params![tag,name,ds,ds.to_le_bytes().to_vec(),payload.to_string(),captured]).unwrap();
+        };
+        insert(66,"time_sync",start,json!({"unix_time":captured-28800}));
+        for ds in (start..=end).step_by(3000) {
+            // Representative actual target gaps: 25 min late HR and 48 min motion gap.
+            if ds >= start+15000 && !(start+140000..start+152000).contains(&ds) {
+                insert(93,"hrv_event",ds,json!({"hr_bpm":[52.0],"rmssd_ms":[35.0]}));
+            }
+            if !(start+130000..start+158800).contains(&ds) {
+                insert(71,"motion_event",ds,json!({"motion_seconds":1}));
+            }
+        }
+        insert(118,"bedtime_period",end,json!({"bedtime_start_ds":start,"bedtime_end_ds":end}));
+        drop(c);
+        let out = build_summary(&db,0,&SignalModelRunner).unwrap();
+        let n = &out["nights"][0];
+        assert_eq!(n["staging_source"],"signals");
+        assert!(n["stages_full"].as_array().unwrap().len() > 100);
+        assert!(n["efficiency"].as_f64().is_some());
+        assert!(!n["sleep_score"].is_null());
+        let _ = std::fs::remove_file(&db);
+    }
 
     #[test]
     fn battery_headline_prefers_the_newest_dated_reading() {
@@ -3428,6 +3498,21 @@ mod tests {
         assert_eq!(value["days"].as_array().unwrap().len(), 14);
         assert_eq!(value["days"][13]["total_sleep_min"], 480.0);
         assert_eq!(value["recent_shortfall_min"], 0.0);
+    }
+
+    #[test]
+    fn debt_matches_independent_calendar_weight_fixture() {
+        let sleep = std::collections::BTreeMap::from_iter((100..105).map(|d| (d, 7 * 3600)));
+        let value = sleep_debt_summary(&sleep);
+        // Five recent days in a 14-calendar-day window: 60 * (1 + 49/52 + 46/52 + 43/52 + 40/52)
+        // =265.3846min, rounded to the pinned45min step ->270min.
+        assert_eq!(value["debt_min"], 270.0);
+        assert_eq!(value["need_h"], 8.0);
+        assert_eq!(value["days"][13]["cumulative_debt_min"], value["debt_min"]);
+        let full = std::collections::BTreeMap::from_iter((100..115).map(|d| (d, 27000)));
+        let personalized = sleep_debt_summary(&full);
+        assert_eq!(personalized["need_h"], 7.5);
+        assert_eq!(personalized["days"][13]["sleep_need_min"], 450.0);
     }
 
     #[test]
