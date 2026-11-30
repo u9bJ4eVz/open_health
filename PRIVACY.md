@@ -1,6 +1,6 @@
 # Public source and local data
 
-This fork publishes application source and synthetic regression fixtures. The publication was prepared from upstream history with a new neutral-author commit, rather than publishing a private development checkout or its history.
+This fork publishes application source and synthetic regression fixtures. The publication was prepared from upstream history with neutral-author commits, rather than publishing a private development checkout or its history.
 
 Excluded from publication: health databases and exports, pairing keys, imported Health records, profiles and goals, sleep adjustments, travel/timezone history, cached summaries, screenshots, device identifiers, signing profiles/certificates, and private development notes. Runtime files are gitignored. Original upstream attribution remains intact.
 

@@ -76,6 +76,8 @@ final class HealthNavigationUITests:XCTestCase {
         reveal(nap, in: app)
         XCTAssertTrue(nap.isHittable); nap.tap()
         XCTAssertTrue(app.navigationBars["Nap"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "asleep · goal")).firstMatch.exists)
+        XCTAssertFalse(app.staticTexts["Sleep Score"].exists)
         capture("Nap detail")
         let napBack = app.navigationBars["Nap"].buttons["Today"]
         if napBack.exists { napBack.tap() }

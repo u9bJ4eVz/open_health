@@ -925,7 +925,7 @@ struct SleepReport: View {
             let metrics = (n.hypnogram.flatMap { st in Sleep.metrics(Sleep.isOuraStaging(n.staging_source) ? st : Sleep.smooth(st, 5), inBedS: n.durationS) })
 
             if !signalsOnly {
-            SleepClockArc(night:n)
+            SleepClockArc(night:n,showGoal:sessionID == nil)
             if let id = n.timezone_id, let zone = TimeZone(identifier: id) {
                 Text(zone.abbreviation(for: Date(timeIntervalSince1970: Double(n.start_unix ?? 0))) ?? id)
                     .font(.caption).foregroundStyle(Obs.ink2)
@@ -955,7 +955,7 @@ struct SleepReport: View {
                 bedtimeEditor(n)
             }
 
-            if let score = n.sleep_score {
+            if sessionID == nil, let score = n.sleep_score {
                 Rule("sleep score")
                 SleepScoreCard(score: score, breathRate: n.breath_rate)
             }
@@ -1378,6 +1378,7 @@ struct PersonalRangeTrack:View {
 struct SleepClockArc:View {
     let night:NightRow
     var compact=false
+    var showGoal=true
     var body:some View {
         VStack(spacing:12) {
             ZStack(alignment:.bottom) {
@@ -1392,7 +1393,7 @@ struct SleepClockArc:View {
                 if !compact {
                     VStack(spacing:5) {
                         Text(HealthDisplay.sleepDuration(night.asleepMinutes)).font(Obs.serif(34,.regular)).monospacedDigit()
-                        Text("asleep · goal \(HealthDisplay.sleepDuration(HealthGoals.load().sleepHours*60))").font(.subheadline).foregroundStyle(Obs.ink2)
+                        Text(showGoal ? "asleep · goal \(HealthDisplay.sleepDuration(HealthGoals.load().sleepHours*60))" : "time asleep").font(.subheadline).foregroundStyle(Obs.ink2)
                     }.padding(.bottom,18)
                 }
             }.frame(height:compact ? 44 : 185)
